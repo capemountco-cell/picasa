@@ -155,7 +155,15 @@ enum PicasaSchema {
 
     static func makeContainer(inMemory: Bool = false) throws -> ModelContainer {
         let schema = Schema(models)
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: inMemory)
+        if inMemory {
+            let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+            return try ModelContainer(for: schema, configurations: [config])
+        }
+        // Make sure Application Support exists on first launch so the store is
+        // created on disk (and never silently falls back to memory).
+        let dir = URL.applicationSupportDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let config = ModelConfiguration(schema: schema, url: dir.appending(path: "Picasa.store"))
         return try ModelContainer(for: schema, configurations: [config])
     }
 }
