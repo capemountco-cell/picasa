@@ -78,6 +78,8 @@ jobs:
     runs-on: macos-15
     needs: test
     timeout-minutes: 45
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -117,6 +119,19 @@ jobs:
           name: Picasa-ipa
           path: Picasa.ipa
           if-no-files-found: error
+
+      - name: Publish to the "picasa-latest" pre-release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Unsigned build of ${GITHUB_SHA::7} (branch ${GITHUB_REF_NAME}, run ${GITHUB_RUN_ID}). Install with Sideloadly."
+          if gh release view picasa-latest >/dev/null 2>&1; then
+            gh release upload picasa-latest Picasa.ipa --clobber
+            gh release edit picasa-latest --notes "$NOTES" --target "$GITHUB_SHA"
+          else
+            gh release create picasa-latest Picasa.ipa --prerelease --title "Picasa (latest build)" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
 
       - name: Upload build log
         if: failure()

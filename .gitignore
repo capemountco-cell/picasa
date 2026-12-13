@@ -7,3 +7,4 @@ DerivedData/
 Payload/
 *.xcresult
 .DS_Store
+dist/
