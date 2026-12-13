@@ -1,0 +1,159 @@
+name: iOS build & test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SUPABASE_URL: https://qxicmbqqyedtggaowvrr.supabase.co
+  # Public (publishable) anon key — the same one the app ships with. Not a secret.
+  SUPABASE_ANON_KEY: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InF4aWNtYnFxeWVkdGdnYW93dnJyIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTQxNTM1MDAsImV4cCI6MjEwOTcyOTUwMH0.-Maqm6RtG8nLqHyNa1OPo1kE5yQbgYOwlYatvZsHeV0
+
+jobs:
+  test:
+    name: Unit tests (iOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Pick a simulator
+        id: sim
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)["devices"]
+          best = None
+          for runtime, devices in data.items():
+              if "iOS" not in runtime:
+                  continue
+              for d in devices:
+                  if d["name"].startswith("iPhone") and d.get("isAvailable", True):
+                      key = (runtime, d["name"])
+                      if best is None or key > best[0]:
+                          best = (key, d["udid"])
+          print(best[1])
+          ')
+          echo "Using simulator $UDID"
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+
+      - name: Run tests
+        run: |
+          set -o pipefail
+          xcodebuild test \
+            -project Picasa.xcodeproj \
+            -scheme Picasa \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.udid }}" \
+            -resultBundlePath TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            | tee xcodebuild-test.log | grep -E "(error:|warning: unre|Test Case|Executed|\*\* TEST)" || true
+          grep -q "\*\* TEST SUCCEEDED \*\*" xcodebuild-test.log
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-log
+          path: |
+            xcodebuild-test.log
+            TestResults.xcresult
+
+  build:
+    name: Build unsigned .ipa
+    runs-on: macos-15
+    needs: test
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate project
+        run: xcodegen generate
+
+      - name: Build Release for device (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild build \
+            -project Picasa.xcodeproj \
+            -scheme Picasa \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            | tee xcodebuild-build.log | grep -E "(error:|\*\* BUILD)" || true
+          grep -q "\*\* BUILD SUCCEEDED \*\*" xcodebuild-build.log
+
+      - name: Package .ipa
+        run: |
+          APP=build/Build/Products/Release-iphoneos/Picasa.app
+          test -d "$APP"
+          rm -rf Payload && mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry Picasa.ipa Payload
+          ls -lh Picasa.ipa
+          unzip -l Picasa.ipa | head -20
+
+      - name: Upload .ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Picasa-ipa
+          path: Picasa.ipa
+          if-no-files-found: error
+
+      - name: Publish to the "picasa-latest" pre-release
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="Unsigned build of ${GITHUB_SHA::7} (branch ${GITHUB_REF_NAME}, run ${GITHUB_RUN_ID}). Install with Sideloadly."
+          if gh release view picasa-latest >/dev/null 2>&1; then
+            gh release upload picasa-latest Picasa.ipa --clobber
+            gh release edit picasa-latest --notes "$NOTES" --target "$GITHUB_SHA"
+          else
+            gh release create picasa-latest Picasa.ipa --prerelease --title "Picasa (latest build)" --notes "$NOTES" --target "$GITHUB_SHA"
+          fi
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: xcodebuild-build.log
+
+  backend:
+    name: Backend smoke test (Supabase)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - name: Type-check edge functions
+        run: |
+          deno check supabase/functions/picasa-api/index.ts
+          deno check supabase/functions/picasa-share/index.ts
+      - name: Zip writer unit test
+        run: deno test --allow-read supabase/functions/picasa-share/zip_test.ts
+      - name: Live backend round trip
+        run: python3 scripts/backend_smoke.py

@@ -1,1 +1,10 @@
 node_modules/
+# Xcode / XcodeGen
+*.xcodeproj/
+build/
+DerivedData/
+*.ipa
+Payload/
+*.xcresult
+.DS_Store
+dist/
